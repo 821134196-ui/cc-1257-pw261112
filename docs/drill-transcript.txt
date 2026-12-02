@@ -1,0 +1,185 @@
+==============================================================================
+迁移演练：行表库 → 分片键值库 ｜ 场景：同窗口两边写入冲突 + 回退
+==============================================================================
+工作目录: /workspace/.migrate-lab
+分片数: 4（按账户分区路由）
+故障剧本: 5 条规则（2 个提交前/后超时分支 + 2 个跨库写后回包丢失 + 1 个通知回包丢失）
+
+── [T+0.0s] 准备：旧行表库播种账户 acct-merchant（期初 0）与历史 op TX-SEED +10000
+   虚拟时钟=1760000000000
+      ✔ PASS 断言｜种子后旧库余额=10000/version=1｜
+
+── [T+0.0s] 迁移阶段 baseline：全量快照回填旧库 → 新分片 KV，建立 CDC 水位
+   虚拟时钟=1760000000000
+   回填统计: 账户=1 分录=1 业务行=1 凭据=1 outbox=0 旧库CP序号=2
+      ✔ PASS 断言｜回填后新库账户余额=10000/version=1｜
+   路由表进入 DUAL：g1 代客户端 → old-row；g2 代客户端 → new-kv
+
+── [T+0.0s] E1 代1客户端(g1) → 旧行表库：TX-2001 +10000，提交后回包丢失
+   虚拟时钟=1760000000000
+   客户端结果: classification=written_lost_reply attempts=2
+   判定说明: 探测到账本行/提交标记 => 写了未回，已幂等补齐后续提交点
+   探测旧库 TX-2001: db=True dedup=False outbox=False markers=1
+      ✔ PASS 断言｜E1 超时被判定为 写了未回(written_lost_reply)｜
+      ✔ PASS 断言｜E1 续跑后旧库余额=20000/version=2｜
+      ✔ PASS 断言｜E1 去重凭据 IDEM-TX-2001 唯一绑定 TX-2001｜
+      ✔ PASS 断言｜E1 通知 NTF-TX-2001 仅一条且 pending｜
+      ✔ PASS 断言｜E1 账本行 LE-TX-2001 仅一条（未因超时重试多算）｜
+
+── [T+0.5s] E2-pre 代2客户端(g2) 从新库读取账户视图（此刻新库仍为回填态 v1）
+   虚拟时钟=1760000000500
+   G2 本地视图: balance=10000 version=1
+      ✔ PASS 断言｜G2 持有陈旧视图 version=1｜
+
+── [T+1.0s] E2 迁移同步 old→new：复制 TX-2001 到新库，提交前超时（没写分支）
+   虚拟时钟=1760000001000
+   捕获超时: scope=new-kv/db/TX-2001 mode=abort_before_commit committed_on_server=False
+   探测新库 TX-2001: db=False dedup=False outbox=False
+   => 判定: not_written（[timeout:new-kv/db/TX-2001] 故障注入：提交前超时，服务端事务中止回滚（疑似没写））
+      ✔ PASS 断言｜E2 超时判定为 没写(not_written)｜
+      ✔ PASS 断言｜E2 新库无任何 TX-2001 提交痕迹｜
+   按“没写”判定用同一 bundle 安全重试: ops=1 points_applied=3 points_duplicate=0
+      ✔ PASS 断言｜E2 重试后新库余额=20000/version=2｜
+      ✔ PASS 断言｜E2 新库三个提交点齐备｜
+      ✔ PASS 断言｜E2 新库账本行仅一条｜
+
+── [T+2.0s] E3 代2客户端 → 新库：TX-2002 +20000 携带陈旧 expected_version=1
+   虚拟时钟=1760000002000
+   预期冲突: [version-conflict] account=acct-merchant expected_version=1 but actual=2（事务已回滚）
+   冲突回滚后探测 TX-2002: db=False dedup=False outbox=False
+      ✔ PASS 断言｜E3 CAS 版本冲突被识别(expected=1 actual=2)｜
+      ✔ PASS 断言｜E3 冲突事务回滚：新库无 TX-2002 任何痕迹｜
+      ✔ PASS 断言｜E3 确实发生了版本冲突并回滚｜
+   G2 刷新视图: balance=20000 version=2
+   刷新后重试成功: 新库余额=40000 version=3
+      ✔ PASS 断言｜E3 重试后新库余额=40000/version=3｜
+      ✔ PASS 断言｜E3 TX-2002 凭据/通知各一条｜
+
+── [T+3.0s] E4 迁移同步 new→old：复制 TX-2002 回旧库，CP-DB 提交后回包丢失
+   虚拟时钟=1760000003000
+   捕获超时: scope=old-row/db/TX-2002 mode=drop_reply_after_commit committed_on_server=True
+   探测旧库 TX-2002: db=True dedup=False outbox=False markers=1
+      ✔ PASS 断言｜E4 超时判定为 写了未回｜
+      ✔ PASS 断言｜E4 旧库 CP-DB 已 durable（余额已含 +20000）｜
+   探测确认已写，重跑同步幂等补齐 dedup/outbox: ops=1 dup=1 applied=2
+      ✔ PASS 断言｜E4 收敛后旧库余额=40000/version=3｜
+      ✔ PASS 断言｜E4 旧库三个提交点齐备且账本行唯一｜
+
+── [T+3.9s] E5a 回退决策前：代2在途请求 TX-2003 +30000 发往新库，提交后超时
+   虚拟时钟=1760000003900
+   捕获超时: mode=drop_reply_after_commit committed_on_server=True
+   探测新库 TX-2003: db=True dedup=False outbox=False
+      ✔ PASS 断言｜E5a 新库判定为 写了未回（CP-DB 已提交）｜
+      ✔ PASS 断言｜E5a 新库余额=70000/version=4（账本行已生效）｜
+      ✔ PASS 断言｜E5a 超时停在 CP-DB 之后：dedup/outbox 尚未提交｜
+
+── [T+4.0s] E5b 迁移切流回退 → old-row；代理用同一去重凭据 IDEM-TX-2003 重发到旧库
+   虚拟时钟=1760000004000
+   路由表阶段=ROLLBACK：g2 当前路由 -> old-row
+      ✔ PASS 断言｜回退后 g2 客户端被路由到旧库｜
+   旧库重发完成: 旧库余额=70000 version=4 凭据重复=False outbox重复=False
+      ✔ PASS 断言｜E5b 旧库余额=70000/version=4（同一笔 TX-2003 在旧库独立提交）｜
+      ✔ PASS 断言｜E5b 旧库 IDEM-TX-2003 绑定同一 op 与同一指纹｜
+      ✔ PASS 断言｜E5b 旧库 NTF-TX-2003 已入 outbox（due=T+7.0s）｜
+
+── [T+5.0s] E6a 冲突窗口：代1用 IDEM-DUP-X 提交 TX-4001 +4000（指纹A）到旧库
+   虚拟时钟=1760000005000
+      ✔ PASS 断言｜E6a 旧库 TX-4001 提交后余额=74000/version=5｜
+
+── [T+5.1s] E6b 同一窗口：代2用同一 IDEM-DUP-X 但不同请求体 TX-4002 +9999（指纹B）到新库
+   虚拟时钟=1760000005100
+      ✔ PASS 断言｜E6b 新库 TX-4002 本地提交后余额=79999/version=5｜
+   两库此刻各自认为 IDEM-DUP-X 绑定自己的 op —— 跨库去重冲突成立
+   对账检出跨库凭据冲突 1 个: ['IDEM-DUP-X']
+     - IDEM-DUP-X @ old-row: TX-4001 fp=a86dde8cac100af6 created_at=1760000005000
+     - IDEM-DUP-X @ new-kv: TX-4002 fp=15a1b005eadc1d0f created_at=1760000005100
+      ✔ PASS 断言｜对账检出恰好 1 个同键异体冲突 IDEM-DUP-X｜
+   修复前只读对账: FAIL=5 项 -> ['cross-balance', 'cross-idem', 'cross-op', 'canonical-ledger', 'notify-no-double']
+      ✔ PASS 断言｜修复前对账确实报出冲突/收敛类 FAIL｜
+
+── [T+5.2s] E6c 对账裁决：先提交者胜（TX-4001@T+5000），负方 TX-4002 补偿回退
+   虚拟时钟=1760000005200
+   裁决动作: idem=IDEM-DUP-X winner=TX-4001 loser=new-kv:TX-4002 补偿分录=LE-REV-TX-4002 取消通知=NTF-TX-4002 凭据改判=True
+      ✔ PASS 断言｜裁决产生 1 个动作且赢家=TX-4001｜
+      ✔ PASS 断言｜负方新库追加补偿分录 LE-REV-TX-4002=-9999｜
+      ✔ PASS 断言｜负方通知 NTF-TX-4002 被取消（不进入补送）｜
+      ✔ PASS 断言｜新库凭据映射已改判赢家 TX-4001｜
+      ✔ PASS 断言｜新库业务行 TX-4002 标记 rolled_back｜
+
+── [T+5.3s] 迁移同步 drain：双向追平 E5/E6 产生的全部原生 op
+   虚拟时钟=1760000005300
+   drain old->new: ops=2 applied=4 dup=2 skip_rolled_back=0
+   drain new->old: ops=1 applied=0 dup=3 skip_rolled_back=1
+      ✔ PASS 断言｜drain 后旧库余额=74000｜
+      ✔ PASS 断言｜drain 后新库余额=74000（补偿+赢家复制后收敛）｜
+      ✔ PASS 断言｜drain 后跨库凭据冲突清零｜
+
+── [T+20.0s] E7 延迟通知补送：时钟推进到 T+20s（全部到期），两库 outbox 分别泵送
+   虚拟时钟=1760000020000
+   旧库泵第1轮: scanned=4 sent=3 first=3 dup=0 ambiguous=1
+      ✔ PASS 断言｜旧库首轮 3 条送达、NTF-TX-2003 回包丢失导致 1 次 ambiguous｜
+      ✔ PASS 断言｜NTF-TX-2003 仍保持 pending 等待补送｜
+   旧库泵第2轮（补送 NTF-TX-2003）: scanned=1 sent=1 dup=1
+      ✔ PASS 断言｜旧库补送 NTF-TX-2003 被接收端去重后标记 sent｜
+   新库 outbox 副本泵: scanned=4 sent=4 dup=4 ambiguous=0
+      ✔ PASS 断言｜新库 4 条通知副本全部投递，但接收端全部去重｜
+
+── [T+20.1s] 最终校验：账本 canonical 求和 + 通知去重计数 + 只读对账
+   虚拟时钟=1760000020100
+   接收端去重台账: 不同 ntf 送达=4 个: ['NTF-TX-2001', 'NTF-TX-2002', 'NTF-TX-2003', 'NTF-TX-4001']
+   投递尝试日志: 9 次；结果分布={'delivered_dup': 5, 'ack_lost': 1, 'delivered_new': 3}
+   内存收件箱: 收件 9 份，其中重复副本 5 份，不同通知 4 个
+      ✔ PASS 断言｜通知：全局不同送达恰为 4 个期望通知｜delivered=['NTF-TX-2001', 'NTF-TX-2002', 'NTF-TX-2003', 'NTF-TX-4001']
+      ✔ PASS 断言｜通知：NTF-TX-4002 已取消且从未送达｜
+      ✔ PASS 断言｜通知：发送尝试 9 次（含补送/双库副本）但不重算｜actual=9
+      ✔ PASS 断言｜通知：收件箱重复副本 5 份，不同通知仍为 4｜
+      ✔ PASS 断言｜账本：canonical 业务 op 集合恰为 5 笔（TX-4002 已回退排除）｜['TX-2001', 'TX-2002', 'TX-2003', 'TX-4001', 'TX-SEED']
+      ✔ PASS 断言｜账本：旧库余额 == 74000（无多算）｜
+      ✔ PASS 断言｜账本：新库余额 == 74000（无多算）｜
+
+对账报告  workdir=/workspace/.migrate-lab
+========================================================================
+[✅ PASS] ledger-integrity-old  旧行表库账实一致（余额=分录代数和）
+        账户 acct-merchant(商户结算账户): 余额=74000 分录代数和=74000 分录数=5 一致
+[✅ PASS] ledger-integrity-new  新分片KV库账实一致（余额=分录代数和）
+        账户 acct-merchant(商户结算账户): 余额=74000 分录代数和=74000 分录数=7 一致
+[✅ PASS] single-effect-old  旧库单操作账本行唯一性
+        每个 op 恰好一条正常分录（幂等 apply 未产生重复账本行）
+[✅ PASS] single-effect-new  新库单操作账本行唯一性
+        每个 op 恰好一条正常分录（幂等 apply 未产生重复账本行）
+[✅ PASS] credential-binding-old  旧库去重凭据绑定完整且指纹一致
+        校验 committed 凭据 5 条
+[✅ PASS] credential-binding-new  新库去重凭据绑定完整且指纹一致
+        校验 committed 凭据 5 条
+[✅ PASS] cross-balance  跨库账户余额收敛（旧行表库 == 新分片 KV）
+        账户 acct-merchant: 两库余额均为 74000（version old=5 new=6）
+[✅ PASS] cross-idem  跨库去重凭据映射一致（同 idem_key 绑定同 op/指纹）
+        两库共有凭据键 5 个，映射全部一致；无同键不同体冲突。
+[✅ PASS] cross-op  跨库业务操作收敛（已提交 op 双向齐备且金额一致）
+        两库共有业务 op 5 个，产物一致。
+        已裁决回退的 op（保留补偿分录，不计入 canonical）: old=[] new=['TX-4002']
+[✅ PASS] canonical-ledger  全局账本不重算（canonical op 去重求和 == 两库余额）
+        账户 acct-merchant: canonical(去重后业务 op 代数和)=74000；旧库余额=74000；新库余额=74000 -> 相等
+[✅ PASS] notify-no-double  延迟通知不重算（稳定 ntf_id + 接收端去重 + 补送台账）
+        应发不同通知 4 个: ['NTF-TX-2001', 'NTF-TX-2002', 'NTF-TX-2003', 'NTF-TX-4001']
+        接收端去重后实际送达 4 个；发送尝试共 9 次（补送/重复投递相关尝试 6 次，均被 ntf_id 去重）
+        已取消通知 1 个: ['NTF-TX-4002']
+          NTF-TX-2001: 接收端去重入账=yes outbox[old:sent/attempts=1, new:sent/attempts=1] 尝试结果={'delivered_new': 1, 'delivered_dup': 1}
+          NTF-TX-2002: 接收端去重入账=yes outbox[old:sent/attempts=1, new:sent/attempts=1] 尝试结果={'delivered_new': 1, 'delivered_dup': 1}
+          NTF-TX-2003: 接收端去重入账=yes outbox[old:sent/attempts=2, new:sent/attempts=1] 尝试结果={'ack_lost': 1, 'delivered_dup': 2}
+          NTF-TX-4001: 接收端去重入账=yes outbox[old:sent/attempts=1, new:sent/attempts=1] 尝试结果={'delivered_new': 1, 'delivered_dup': 1}
+[ℹ️  INFO] migration-state  迁移阶段与 CDC 水位（信息项）
+        phase=rollback
+        ckpt old->new: {"last_seq": 14}
+        ckpt new->old: {"shards": {"0": 0, "1": 0, "2": 0, "3": 10}}
+========================================================================
+汇总: PASS=11 FAIL=0 WARN=0 INFO=1
+结论: 对账通过 —— 冲突/回退窗口内账本与通知均未多算。
+      ✔ PASS 断言｜最终只读对账 0 FAIL｜failures=[]
+
+==============================================================================
+🎉 演练通过：同窗口冲突与回退后，账本余额 74000 与 canonical 完全一致，
+   4 条通知各送达一次（9 次发送尝试全部被幂等/去重吸收），对账全部 PASS。
+==============================================================================
+
+演练报告已写入: /workspace/.migrate-lab/drill-report.json

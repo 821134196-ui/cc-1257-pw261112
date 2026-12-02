@@ -32,3 +32,7 @@ test-results/
 *.sqlite3-shm
 *.sqlite3-journal
 !*.traineddata.gz
+
+# migratekit 演练/命令运行产物（SQLite 文件已被上面的 *.db 覆盖；
+# 目录内还有 drill-report.json 等运行报告，整体不入库）
+.migrate-lab/
